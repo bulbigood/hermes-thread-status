@@ -1,8 +1,10 @@
 """Hermes entry point. Delivery is opt-in and limited to configured topics."""
 import logging
+from functools import partial
 from threading import RLock
 
-from .core import Topic, Tracker
+from .core import State, Topic, Tracker
+from .state_store import pending_delegation, routing_entry
 
 
 def current_topic(platform, session):
@@ -26,13 +28,8 @@ def reset_topic(platform, session):
     # /new runs outside a turn: its ContextVars may be empty or stale. Hermes
     # persists the replacement route before emitting on_session_reset.
     from hermes_constants import get_routing_process_hermes_home, profile_name_for_home
-    from hermes_state_registry import acquire, release
     home = get_routing_process_hermes_home()
-    db = acquire(home / 'state.db')
-    try:
-        entry = db.gateway_routing_entry_for_session(session)
-    finally:
-        release(db)
+    entry = routing_entry(home, session)
     if not entry or entry.get('suspended'):
         return None
     origin = entry.get('origin') or {}
@@ -45,7 +42,8 @@ def reset_topic(platform, session):
     return Topic(profile, platform, str(chat), str(thread))
 
 
-def bind(ctx, route=current_topic, publish=preview, reset_route=reset_topic):
+def bind(ctx, route=current_topic, publish=preview, reset_route=reset_topic,
+         pending_work=None):
     tracker, lock = Tracker(), RLock()
 
     def observe(event):
@@ -68,6 +66,12 @@ def bind(ctx, route=current_topic, publish=preview, reset_route=reset_topic):
                     state = tracker.start(topic, owner)
                 elif event == 'on_session_end' and turn_id:
                     state = tracker.finish(topic, owner, completed, interrupted, failed)
+                    if state is State.DONE and topic.platform == 'telegram' and pending_work is not None:
+                        pending = pending_work(session_id)
+                        if pending is None:
+                            state = State.UNKNOWN
+                        elif pending:
+                            state = State.WORKING
                 elif event in ('on_human_input_request', 'on_human_input_resolved'):
                     state = tracker.wait(topic, session_id, request_id, kind,
                                          resolved=event == 'on_human_input_resolved')
@@ -85,5 +89,6 @@ def bind(ctx, route=current_topic, publish=preview, reset_route=reset_topic):
 def register(ctx):
     from hermes_constants import get_hermes_home
     from .live import configured
-    delivery = configured(get_hermes_home())
-    bind(ctx, publish=delivery or preview)
+    home = get_hermes_home()
+    delivery = configured(home)
+    bind(ctx, publish=delivery or preview, pending_work=partial(pending_delegation, home))
