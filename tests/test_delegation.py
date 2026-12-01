@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import unittest
 from contextlib import closing
@@ -8,7 +9,7 @@ from types import SimpleNamespace
 
 from thread_status import bind
 from thread_status.core import State, Topic
-from thread_status.state_store import pending_delegation
+from thread_status.state_store import compression_continues, pending_delegation
 
 
 TOPIC = Topic('default', 'telegram', '123', '12')
@@ -33,7 +34,8 @@ class Delegation(unittest.TestCase):
         bind(SimpleNamespace(register_hook=self.hooks.__setitem__),
              route=lambda platform, session: TOPIC, reset_route=lambda platform, session: TOPIC,
              publish=lambda topic, state: self.seen.append(state),
-             pending_work=partial(pending_delegation, self.home))
+             pending_work=partial(pending_delegation, self.home),
+             continues=partial(compression_continues, self.home))
 
     def write(self, sql, *params):
         with self.db:
@@ -120,6 +122,57 @@ class Delegation(unittest.TestCase):
         self.admission('owned', 'queued')
         self.assertIs(pending_delegation(self.home, 'tip'), True)
         self.assertIs(pending_delegation(self.home, 'reset'), False)
+
+    def test_completion_turn_can_finish_after_a_verified_compression_rotation(self):
+        self.start('dispatch')
+        self.unit('unit')
+        self.assertEqual(self.end('dispatch'), State.WORKING)
+        self.unit('unit', state='completed', delivery='delivered')
+        self.start('wake')
+        self.write('INSERT INTO sessions VALUES (?, ?, ?, ?, ?)', 's', None, 'telegram', 'compression', None)
+        self.write('INSERT INTO sessions VALUES (?, ?, ?, ?, ?)', 'tip', 's', 'telegram', None, None)
+        self.write('INSERT INTO sessions VALUES (?, ?, ?, ?, ?)', 'fork', 's', 'telegram', None, '{"_reset_from":"s"}')
+        self.assertEqual(self.end('different-turn', 'tip'), State.WORKING)
+        self.assertEqual(self.end('wake', 'fork'), State.WORKING)
+        self.assertEqual(self.end('wake', 'tip'), State.DONE)
+
+    def test_reset_fences_late_end_from_the_compression_lineage(self):
+        self.start('wake')
+        self.write('INSERT INTO sessions VALUES (?, ?, ?, ?, ?)', 's', None, 'telegram', 'compression', None)
+        self.write('INSERT INTO sessions VALUES (?, ?, ?, ?, ?)', 'tip', 's', 'telegram', None, None)
+        self.fire('on_session_reset', 'new', old_session_id='tip')
+        self.assertEqual(self.end('wake', 'tip'), State.FRESH)
+        self.assertEqual(self.end('wake', 's'), State.FRESH)
+        self.start('late-llm', 's')
+        self.assertEqual(self.seen[-1], State.FRESH)
+
+    def test_promised_retries_hold_done_through_claim_and_final_delivery(self):
+        self.write('CREATE TABLE resumable_subagents (subagent_id TEXT PRIMARY KEY, state TEXT, record_json TEXT)')
+        self.unit('unit', state='error', delivery='delivered')
+
+        def resume(state, **details):
+            self.write('INSERT OR REPLACE INTO resumable_subagents VALUES (?, ?, ?)',
+                       'child', state, json.dumps(dict(unit_id='unit', **details)))
+
+        resume('resumable')  # Manual only.
+        self.assertFalse(pending_delegation(self.home, 's'))
+        for state, details in [('resumable', {}), ('expired', {}), ('claimed', {'auto_claim': 's'})]:
+            with self.subTest(state=state):
+                resume(state, auto_promised=True, **details)
+                self.start(state)
+                self.assertEqual(self.end(state), State.WORKING)
+                self.assertFalse(pending_delegation(self.home, 'unrelated'))
+        resume('resumable', auto_promised=False)  # Parent cancels the promise.
+        self.start('cancelled')
+        self.assertEqual(self.end('cancelled'), State.DONE)
+        resume('expired', auto_promised=True, auto_gave_up='retry limit')
+        self.unit('report', state='error', delivery='pending')
+        self.start('report-pending')
+        self.assertEqual(self.end('report-pending'), State.WORKING)
+        self.unit('report', state='error', delivery='delivered')
+        self.admission('report', 'started')
+        self.start('report-delivered')
+        self.assertEqual(self.end('report-delivered'), State.DONE)
 
     def test_stopped_and_failed_keep_priority(self):
         self.unit('running')

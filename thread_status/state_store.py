@@ -9,9 +9,7 @@ LOG = logging.getLogger(__name__)
 
 # A compression rotation changes the transcript ID, not the conversation.
 # A reset, branch, or delegate can also have a parent, but is a new owner.
-# Read the dispatch and FIFO predicates in one SQLite snapshot: the durable
-# delivery acknowledgement means admission, not that the parent ran the turn.
-_PENDING = """
+_OWNERS = """
 WITH RECURSIVE owners(id) AS (
     VALUES (?)
     UNION
@@ -25,6 +23,11 @@ WITH RECURSIVE owners(id) AS (
       AND json_extract(child.model_config, '$._branched_from') IS NOT parent.id
       AND json_extract(child.model_config, '$._delegate_from') IS NOT parent.id
 )
+"""
+
+# The durable delivery acknowledgement means admission, not that the parent
+# ran the turn. All predicates run in the same SQLite snapshot.
+_PENDING = _OWNERS + """
 SELECT EXISTS (
     SELECT 1 FROM async_delegations
     WHERE parent_session_id IN (SELECT id FROM owners)
@@ -38,13 +41,28 @@ SELECT EXISTS (
 )
 """
 
+# Hermes can mark a unit delivered without offering a wake if it promises an
+# automatic resume. An expired promise is still owed until Hermes reports
+# giving up; a manual-only resume is not. A dispatched retry has a ledger row.
+_PROMISED = """
+OR EXISTS (
+    SELECT 1 FROM resumable_subagents AS child
+    JOIN async_delegations AS unit ON unit.delegation_id = json_extract(child.record_json, '$.unit_id')
+    WHERE unit.parent_session_id IN (SELECT id FROM owners)
+      AND (child.state IN ('resumable', 'expired')
+           OR (child.state = 'claimed' AND json_extract(child.record_json, '$.auto_claim') IS NOT NULL))
+      AND json_extract(child.record_json, '$.auto_promised')
+      AND json_extract(child.record_json, '$.auto_gave_up') IS NULL
+)
+"""
 
-def _read(home, statement, session_id):
+
+def _read(home, query):
     try:
         uri = (home / 'state.db').absolute().as_uri() + '?mode=ro'
         # Do not initialize the database or stall turn finalization on a lock.
         with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as db:
-            return db.execute(statement, (session_id,)).fetchone()
+            return query(db)
     except (OSError, sqlite3.Error) as exc:
         LOG.warning('thread-status could not read Hermes state: %s', type(exc).__name__)
         return None
@@ -52,15 +70,27 @@ def _read(home, statement, session_id):
 
 def pending_delegation(home, session_id):
     """True while detached work or its wake is pending; None if not verifiable."""
-    row = _read(home, _PENDING, session_id)
-    return bool(row[0]) if row is not None else None
+    def query(db):
+        # v0.22.5 predates auto-resume. Inspect the optional table and query
+        # the data in a single transaction, not in two successive snapshots.
+        db.execute('BEGIN')
+        has_resume = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='resumable_subagents'").fetchone()
+        return bool(db.execute(_PENDING + (_PROMISED if has_resume else ''), (session_id,)).fetchone()[0])
+    return _read(home, query)
+
+
+def compression_continues(home, previous, current):
+    """Match forward across persisted compression edges only."""
+    sql = _OWNERS + 'SELECT EXISTS (SELECT 1 FROM owners WHERE id = ?)'
+    return bool(_read(home, lambda db: db.execute(sql, (current, previous)).fetchone()[0]))
 
 
 def routing_entry(home, session_id):
     """Find the current route for the replacement session in the launch store."""
-    row = _read(home, """
+    sql = """
         SELECT entry_json FROM gateway_routing
         WHERE json_extract(CASE WHEN json_valid(entry_json) THEN entry_json END, '$.session_id') = ?
         LIMIT 1
-    """, session_id)
+    """
+    row = _read(home, lambda db: db.execute(sql, (session_id,)).fetchone())
     return json.loads(row[0]) if row is not None else None

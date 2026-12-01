@@ -4,7 +4,7 @@ from functools import partial
 from threading import RLock
 
 from .core import State, Topic, Tracker
-from .state_store import pending_delegation, routing_entry
+from .state_store import compression_continues, pending_delegation, routing_entry
 
 
 def current_topic(platform, session):
@@ -43,8 +43,8 @@ def reset_topic(platform, session):
 
 
 def bind(ctx, route=current_topic, publish=preview, reset_route=reset_topic,
-         pending_work=None):
-    tracker, lock = Tracker(), RLock()
+         pending_work=None, continues=None):
+    tracker, lock = Tracker(continues), RLock()
 
     def observe(event):
         def hook(*, session_id='', platform='', turn_id='', parent_session_id='',
@@ -91,4 +91,5 @@ def register(ctx):
     from .live import configured
     home = get_hermes_home()
     delivery = configured(home)
-    bind(ctx, publish=delivery or preview, pending_work=partial(pending_delegation, home))
+    bind(ctx, publish=delivery or preview, pending_work=partial(pending_delegation, home),
+         continues=partial(compression_continues, home))
