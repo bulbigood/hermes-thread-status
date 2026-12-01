@@ -46,13 +46,20 @@ SELECT EXISTS (
 # giving up; a manual-only resume is not. A dispatched retry has a ledger row.
 # An automatic claim names the parent directly: the old unit can be pruned
 # after the claim and before the retry writes its own dispatch row.
+# If dispatch is refused, Hermes drops the claim but retains the owner list.
 _PROMISED = """
 OR EXISTS (
     SELECT 1 FROM resumable_subagents AS child
     LEFT JOIN async_delegations AS unit ON unit.delegation_id = json_extract(child.record_json, '$.unit_id')
     WHERE json_extract(child.record_json, '$.auto_promised')
       AND json_extract(child.record_json, '$.auto_gave_up') IS NULL
-      AND ((child.state IN ('resumable', 'expired') AND unit.parent_session_id IN (SELECT id FROM owners))
+      AND ((child.state IN ('resumable', 'expired') AND (
+                unit.parent_session_id IN (SELECT id FROM owners)
+                OR (unit.delegation_id IS NULL AND EXISTS (
+                    SELECT 1 FROM json_each(child.record_json, '$.owners') AS owner
+                    WHERE owner.value IN (SELECT id FROM owners)
+                ))
+           ))
            OR (child.state = 'claimed' AND json_extract(child.record_json, '$.auto_claim') IN (SELECT id FROM owners)))
 )
 """

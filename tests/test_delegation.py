@@ -194,6 +194,24 @@ class Delegation(unittest.TestCase):
         self.start('retry-handled', 'tip')
         self.assertEqual(self.end('retry-handled', 'tip'), State.DONE)
 
+    def test_pruned_retry_waits_after_transient_dispatch_refusal(self):
+        self.write('CREATE TABLE resumable_subagents (subagent_id TEXT PRIMARY KEY, state TEXT, record_json TEXT)')
+        self.unit('original', state='error', delivery='delivered')
+        claim = json.dumps(dict(unit_id='original', owners=['s'], auto_claim='s', auto_promised=True))
+        self.write('INSERT INTO resumable_subagents VALUES (?, ?, ?)', 'child', 'claimed', claim)
+        self.write("DELETE FROM async_delegations WHERE delegation_id = 'original'")
+        self.write("UPDATE resumable_subagents SET state = 'resumable', record_json = json_remove(record_json, '$.auto_claim')")
+        self.start('dispatch-refused')
+        self.assertEqual(self.end('dispatch-refused'), State.WORKING)
+        self.assertIs(pending_delegation(self.home, 'unrelated'), False)
+        for release in ("json_set(record_json, '$.auto_gave_up', 'no route')",
+                        "json_remove(record_json, '$.auto_promised')"):
+            with self.subTest(release=release):
+                self.write(f'UPDATE resumable_subagents SET record_json = {release}')
+                self.assertIs(pending_delegation(self.home, 's'), False)
+                self.write("UPDATE resumable_subagents SET record_json = json_remove(json_set(record_json, '$.auto_promised', 1), '$.auto_gave_up')")
+                self.assertIs(pending_delegation(self.home, 's'), True)
+
     def test_stopped_and_failed_keep_priority(self):
         self.unit('running')
         self.start('interrupted')
