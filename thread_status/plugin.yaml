@@ -1,6 +1,6 @@
 name: thread-status
 version: "0.4.1"
-description: Show foreground turn status in allowlisted Telegram topic icons.
+description: Show turn and background delegation status in allowlisted Telegram topic icons.
 provides_hooks:
   - on_session_start
   - on_session_reset

@@ -36,8 +36,9 @@ class Turn:
 
 
 class Tracker:
-    def __init__(self):
+    def __init__(self, continues=None):
         self.active = {}
+        self.continues = continues
         # Bound transient history; a late hook can arrive even when no turn
         # from the retired session had reached pre_llm_call yet.
         self.retired = deque(maxlen=1024)
@@ -50,7 +51,12 @@ class Tracker:
         if key in self.retired or key in self.seen:
             return None
         self.seen.append(key)
-        self.active.pop(topic, None)
+        current = self.active.pop(topic, None)
+        if old_session and current and self.continues:
+            previous = current.owner[0]
+            if previous not in (old_session, session) and (
+                    self.continues(previous, old_session) or self.continues(old_session, previous)):
+                self.retired.append((topic, previous))
         return State.FRESH
 
     def start(self, topic, owner):
@@ -60,7 +66,8 @@ class Tracker:
         if key not in self.seen:
             self.seen.append(key)
         current = self.active.get(topic)
-        if current and current.owner == owner:
+        if current and self._same_turn(current.owner, owner):
+            current.owner = owner
             return None
         self.active[topic] = Turn(owner)
         return State.WORKING
@@ -78,7 +85,7 @@ class Tracker:
 
     def finish(self, topic, owner, completed=False, interrupted=False, failed=False):
         current = self.active.get(topic)
-        if not current or current.owner != owner:
+        if not current or (topic, owner[0]) in self.retired or not self._same_turn(current.owner, owner):
             return None
         del self.active[topic]
         if interrupted:
@@ -86,3 +93,7 @@ class Tracker:
         if failed:
             return State.FAILED
         return State.DONE if completed else State.UNKNOWN
+
+    def _same_turn(self, current, owner):
+        return current[1] == owner[1] and (current[0] == owner[0] or (
+            self.continues is not None and self.continues(current[0], owner[0])))
