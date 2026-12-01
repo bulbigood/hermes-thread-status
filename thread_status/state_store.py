@@ -44,15 +44,16 @@ SELECT EXISTS (
 # Hermes can mark a unit delivered without offering a wake if it promises an
 # automatic resume. An expired promise is still owed until Hermes reports
 # giving up; a manual-only resume is not. A dispatched retry has a ledger row.
+# An automatic claim names the parent directly: the old unit can be pruned
+# after the claim and before the retry writes its own dispatch row.
 _PROMISED = """
 OR EXISTS (
     SELECT 1 FROM resumable_subagents AS child
-    JOIN async_delegations AS unit ON unit.delegation_id = json_extract(child.record_json, '$.unit_id')
-    WHERE unit.parent_session_id IN (SELECT id FROM owners)
-      AND (child.state IN ('resumable', 'expired')
-           OR (child.state = 'claimed' AND json_extract(child.record_json, '$.auto_claim') IS NOT NULL))
-      AND json_extract(child.record_json, '$.auto_promised')
+    LEFT JOIN async_delegations AS unit ON unit.delegation_id = json_extract(child.record_json, '$.unit_id')
+    WHERE json_extract(child.record_json, '$.auto_promised')
       AND json_extract(child.record_json, '$.auto_gave_up') IS NULL
+      AND ((child.state IN ('resumable', 'expired') AND unit.parent_session_id IN (SELECT id FROM owners))
+           OR (child.state = 'claimed' AND json_extract(child.record_json, '$.auto_claim') IN (SELECT id FROM owners)))
 )
 """
 

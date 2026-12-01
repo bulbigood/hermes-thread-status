@@ -174,6 +174,26 @@ class Delegation(unittest.TestCase):
         self.start('report-delivered')
         self.assertEqual(self.end('report-delivered'), State.DONE)
 
+    def test_auto_claim_still_holds_working_when_original_unit_is_pruned(self):
+        self.write('CREATE TABLE resumable_subagents (subagent_id TEXT PRIMARY KEY, state TEXT, record_json TEXT)')
+        self.write('INSERT INTO sessions VALUES (?, ?, ?, ?, ?)', 's', None, 'telegram', 'compression', None)
+        self.write('INSERT INTO sessions VALUES (?, ?, ?, ?, ?)', 'tip', 's', 'telegram', None, None)
+        self.unit('original', state='error', delivery='delivered')
+        claim = json.dumps(dict(unit_id='original', auto_claim='s', auto_promised=True))
+        self.write('INSERT INTO resumable_subagents VALUES (?, ?, ?)', 'child', 'claimed', claim)
+        self.write("DELETE FROM async_delegations WHERE delegation_id = 'original'")
+        self.start('while-claimed', 'tip')
+        self.assertEqual(self.end('while-claimed', 'tip'), State.WORKING)
+        self.assertIs(pending_delegation(self.home, 'unrelated'), False)
+
+        self.unit('retry', session='tip')
+        self.write("UPDATE resumable_subagents SET state = 'running', record_json = json_remove(record_json, '$.auto_claim')")
+        self.start('retry-dispatched', 'tip')
+        self.assertEqual(self.end('retry-dispatched', 'tip'), State.WORKING)
+        self.unit('retry', session='tip', state='completed', delivery='delivered')
+        self.start('retry-handled', 'tip')
+        self.assertEqual(self.end('retry-handled', 'tip'), State.DONE)
+
     def test_stopped_and_failed_keep_priority(self):
         self.unit('running')
         self.start('interrupted')
